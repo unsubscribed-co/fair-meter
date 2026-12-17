@@ -8,7 +8,7 @@ import * as eventsTargets from 'aws-cdk-lib/aws-events-targets';
 import * as glue from 'aws-cdk-lib/aws-glue';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
-import { DynamoEventSource, SqsDlq, SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
+import { DynamoEventSource, SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as lambdaNode from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
@@ -67,8 +67,9 @@ export interface MeteringRetryProps extends TableKeysProps {
  *
  * Why a queue and not just retrying inline: the SDK already retries inside the request; when
  * DynamoDB is still failing after that, waiting longer would hold the user's answer hostage and
- * still lose the record if the Lambda dies. SQS keeps it for days, retries every minute, and parks
- * it in the DLQ (alarm, console redrive) instead of dropping it.
+ * still lose the record if the Lambda dies. SQS keeps it for days, the Lambda drains it every 15 minutes (not an SQS
+ * trigger, whose pollers ask the empty queue all day), and a record failing 10 runs is parked in the DLQ (alarm,
+ * redrive) instead of dropped.
  */
 export class MeteringRetry extends Construct {
   readonly queue: sqs.Queue;
@@ -85,24 +86,30 @@ export class MeteringRetry extends Construct {
       enforceSSL: true,
     });
     this.queue = new sqs.Queue(this, 'Queue', {
-      // >= 6x the consumer timeout, as Lambda recommends for SQS sources.
+      // Longer than the drain's Lambda timeout: a message isn't received twice in one run.
       visibilityTimeout: cdk.Duration.seconds(60),
       retentionPeriod: cdk.Duration.days(4),
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
-      // ~10 minutes of retries before a record is parked.
+      // 10 runs, about 2.5 hours of retries, before a record is parked.
       deadLetterQueue: { queue: this.deadLetterQueue, maxReceiveCount: 10 },
     });
 
     this.fn = meteringFunction(this, 'Fn', {
       handler: 'retry-handler.ts',
-      timeout: cdk.Duration.seconds(10),
-      environment: { TABLE_NAME: props.table.tableName, DLQ_URL: this.deadLetterQueue.queueUrl, ...tableKeysEnv(props.tableKeys) },
+      // The drain stops receiving at 40 seconds.
+      timeout: cdk.Duration.seconds(50),
+      environment: { TABLE_NAME: props.table.tableName, QUEUE_URL: this.queue.queueUrl, DLQ_URL: this.deadLetterQueue.queueUrl, ...tableKeysEnv(props.tableKeys) },
       logGroup: monthOfLogs(this, 'Logs'),
     });
     // The usage transaction: one conditional Put plus Updates.
     props.table.grant(this.fn, 'dynamodb:PutItem', 'dynamodb:UpdateItem');
-    this.fn.addEventSource(new SqsEventSource(this.queue, { batchSize: 10, reportBatchItemFailures: true }));
+    this.queue.grantConsumeMessages(this.fn);
+    new events.Rule(this, 'DrainSchedule', {
+      description: 'Record the usage waiting on the metering retry queue',
+      schedule: events.Schedule.rate(cdk.Duration.minutes(15)),
+      targets: [new eventsTargets.LambdaFunction(this.fn, { retryAttempts: 2 })],
+    });
     // A message that can never be recorded is parked at once.
     this.deadLetterQueue.grantSendMessages(this.fn);
 

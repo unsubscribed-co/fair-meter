@@ -108,6 +108,47 @@ exports[`MeteringRetry with an alarmAction: v0.2.0's template (Nieto's construct
       },
       "Type": "AWS::SQS::QueuePolicy",
     },
+    "RetryDrainSchedule038B4254": {
+      "Properties": {
+        "Description": "Record the usage waiting on the metering retry queue",
+        "ScheduleExpression": "rate(15 minutes)",
+        "State": "ENABLED",
+        "Targets": [
+          {
+            "Arn": {
+              "Fn::GetAtt": [
+                "RetryFn42ADAF5E",
+                "Arn",
+              ],
+            },
+            "Id": "Target0",
+            "RetryPolicy": {
+              "MaximumRetryAttempts": 2,
+            },
+          },
+        ],
+      },
+      "Type": "AWS::Events::Rule",
+    },
+    "RetryDrainScheduleAllowEventRuleSRetryFn92935D0EF62241B0": {
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": {
+          "Fn::GetAtt": [
+            "RetryFn42ADAF5E",
+            "Arn",
+          ],
+        },
+        "Principal": "events.amazonaws.com",
+        "SourceArn": {
+          "Fn::GetAtt": [
+            "RetryDrainSchedule038B4254",
+            "Arn",
+          ],
+        },
+      },
+      "Type": "AWS::Lambda::Permission",
+    },
     "RetryFn42ADAF5E": {
       "DependsOn": [
         "RetryFnServiceRoleDefaultPolicyFB15B11F",
@@ -129,6 +170,9 @@ exports[`MeteringRetry with an alarmAction: v0.2.0's template (Nieto's construct
               "Ref": "RetryDlqA4A2D928",
             },
             "NODE_OPTIONS": "--enable-source-maps",
+            "QUEUE_URL": {
+              "Ref": "RetryQueueFFB8122F",
+            },
             "TABLE_NAME": {
               "Ref": "TD925BC7E",
             },
@@ -149,7 +193,7 @@ exports[`MeteringRetry with an alarmAction: v0.2.0's template (Nieto's construct
           ],
         },
         "Runtime": "nodejs24.x",
-        "Timeout": 10,
+        "Timeout": 50,
       },
       "Type": "AWS::Lambda::Function",
     },
@@ -244,24 +288,6 @@ exports[`MeteringRetry with an alarmAction: v0.2.0's template (Nieto's construct
         ],
       },
       "Type": "AWS::IAM::Policy",
-    },
-    "RetryFnSqsEventSourceSRetryQueue4D82CB801A73B55C": {
-      "Properties": {
-        "BatchSize": 10,
-        "EventSourceArn": {
-          "Fn::GetAtt": [
-            "RetryQueueFFB8122F",
-            "Arn",
-          ],
-        },
-        "FunctionName": {
-          "Ref": "RetryFn42ADAF5E",
-        },
-        "FunctionResponseTypes": [
-          "ReportBatchItemFailures",
-        ],
-      },
-      "Type": "AWS::Lambda::EventSourceMapping",
     },
     "RetryLogs67FF4E12": {
       "DeletionPolicy": "Delete",

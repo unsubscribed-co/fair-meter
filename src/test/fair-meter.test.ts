@@ -336,8 +336,9 @@ describe('record', () => {
     ddbMock.reset();
     ddbMock.on(TransactWriteCommand).resolves({});
     process.env.TABLE_NAME = 't';
-    const { handler } = require('../retry-handler') as typeof import('../retry-handler');
-    expect(await handler({ Records: [{ messageId: 'm1', body }] } as unknown as SQSEvent)).toEqual({ batchItemFailures: [] });
+    const { retryUsage } = require('../retry-handler') as typeof import('../retry-handler');
+    const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+    expect(await retryUsage(ddb, new SQSClient({}), { tableName: 't', dlqUrl: 'q' }, { Records: [{ messageId: 'm1', body }] } as unknown as SQSEvent)).toEqual({ batchItemFailures: [] });
     expect(sentTransactions()[0]).toEqual(inline);
   });
 
