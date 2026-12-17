@@ -1,17 +1,21 @@
 import { mockClient } from 'aws-sdk-client-mock';
 import { DynamoDBDocumentClient, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
-import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DeleteMessageBatchCommand, ReceiveMessageCommand, SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import type { SQSEvent } from 'aws-lambda';
 import type { UsageRecord } from '../ledger';
 
 const ddb = mockClient(DynamoDBDocumentClient);
 const sqs = mockClient(SQSClient);
-let handler: (e: SQSEvent) => Promise<{ batchItemFailures: { itemIdentifier: string }[] }>;
+let mod: typeof import('../retry-handler');
+const clients = () => [DynamoDBDocumentClient.from(new DynamoDBClient({})), new SQSClient({})] as const;
+const CFG = { tableName: 'retry-table', dlqUrl: 'https://sqs/dlq', queueUrl: 'https://sqs/retry' };
+const handler = (e: SQSEvent) => mod.retryUsage(...clients(), CFG, e);
 
 beforeAll(() => {
   process.env.TABLE_NAME = 'retry-table';
   process.env.DLQ_URL = 'https://sqs/dlq';
-  ({ handler } = require('../retry-handler'));
+  mod = require('../retry-handler');
 });
 beforeEach(() => {
   ddb.reset();
@@ -66,4 +70,38 @@ test('a malformed message whose DLQ send fails is a batch item failure, as befor
   sqs.on(SendMessageCommand).rejects(new Error('sqs down'));
   const res = await handler(event(message('m1', 'not json')));
   expect(res).toEqual({ batchItemFailures: [{ itemIdentifier: 'm1' }] });
+});
+
+describe('drain: the 15-minute schedule empties the queue', () => {
+  const received = (id: string, body: string) => ({ MessageId: id, Body: body, ReceiptHandle: `r-${id}`, Attributes: { ApproximateReceiveCount: '1' } });
+
+  test('records each batch, deletes what was recorded or parked, keeps failures, stops when empty', async () => {
+    sqs.on(SendMessageCommand).resolves({});
+    sqs.on(DeleteMessageBatchCommand).resolves({});
+    sqs.on(ReceiveMessageCommand)
+      .resolvesOnce({ Messages: [received('m1', JSON.stringify(record('a'))), received('m2', JSON.stringify(record('b'))), received('m3', 'not json')] })
+      .resolvesOnce({ Messages: [received('m4', JSON.stringify(record('c')))] })
+      .resolves({});
+    ddb.on(TransactWriteCommand).resolvesOnce({}).rejectsOnce(new Error('still down')).resolves({});
+    expect(await mod.drain(...clients(), CFG, 40_000)).toEqual({ done: 3, failed: 1 });
+    const receives = sqs.commandCalls(ReceiveMessageCommand);
+    expect(receives).toHaveLength(3);
+    expect(receives[0].args[0].input).toMatchObject({ QueueUrl: 'https://sqs/retry', MaxNumberOfMessages: 10, MessageSystemAttributeNames: ['ApproximateReceiveCount'] });
+    expect(sqs.commandCalls(DeleteMessageBatchCommand).map((c) => c.args[0].input.Entries!.map((e) => e.ReceiptHandle))).toEqual([['r-m1', 'r-m3'], ['r-m4']]);
+  });
+
+  test('an empty queue costs one receive and logs nothing', async () => {
+    sqs.on(ReceiveMessageCommand).resolves({});
+    expect(await mod.drain(...clients(), CFG, 40_000)).toEqual({ done: 0, failed: 0 });
+    expect(sqs.commandCalls(ReceiveMessageCommand)).toHaveLength(1);
+    expect(console.log).not.toHaveBeenCalled();
+  });
+
+  test('stops at its time budget', async () => {
+    sqs.on(ReceiveMessageCommand).resolves({ Messages: [received('m1', JSON.stringify(record('a')))] });
+    sqs.on(DeleteMessageBatchCommand).resolves({});
+    ddb.on(TransactWriteCommand).resolves({});
+    expect(await mod.drain(...clients(), CFG, 0)).toEqual({ done: 0, failed: 0 });
+    expect(sqs.commandCalls(ReceiveMessageCommand)).toHaveLength(0);
+  });
 });

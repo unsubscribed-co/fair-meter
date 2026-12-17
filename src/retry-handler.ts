@@ -1,18 +1,19 @@
 import type { SQSBatchResponse, SQSEvent } from 'aws-lambda';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
+import { DeleteMessageBatchCommand, ReceiveMessageCommand, SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { recordUsage, usageTransaction, type UsageRecord } from './ledger';
 
 /**
  * Durable retry path for usage an app could not record after the provider already answered.
  * Messages are UsageRecords (any app); recording is idempotent, so redelivery is harmless.
  * A message that can never be recorded is parked in the dead-letter queue at once; one that keeps
- * failing lands there after 10 receives. The DLQ alarms; the nightly redrive (redrive-handler.ts)
+ * failing lands there after 10 receives (10 runs of [drain], about 2.5 hours). The DLQ alarms; the nightly redrive (redrive-handler.ts)
  * puts its valid records back.
  */
 const TABLE_NAME = process.env.TABLE_NAME ?? '';
 const DLQ_URL = process.env.DLQ_URL ?? '';
+const QUEUE_URL = process.env.QUEUE_URL ?? '';
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const sqs = new SQSClient({});
 
@@ -57,4 +58,39 @@ export async function retryUsage(
   return { batchItemFailures };
 }
 
-export const handler = (event: SQSEvent): Promise<SQSBatchResponse> => retryUsage(ddb, sqs, { tableName: TABLE_NAME, dlqUrl: DLQ_URL }, event);
+/**
+ * Every 15 minutes (MeteringRetry's schedule): receives the queue's records until it is empty or [budgetMs] runs out,
+ * and deletes each one recorded or parked. A failure stays, to be received again next run (DLQ after 10 receives).
+ * Polled on a schedule, not an SQS trigger: Lambda's pollers would ask the empty queue ~8,700 times a day per queue.
+ */
+export async function drain(
+  ddb: DynamoDBDocumentClient,
+  sqs: SQSClient,
+  cfg: { tableName: string; dlqUrl: string; queueUrl: string },
+  budgetMs: number,
+): Promise<{ done: number; failed: number }> {
+  const until = Date.now() + budgetMs;
+  const result = { done: 0, failed: 0 };
+  while (Date.now() < until) {
+    const { Messages = [] } = await sqs.send(new ReceiveMessageCommand({
+      QueueUrl: cfg.queueUrl, MaxNumberOfMessages: 10, WaitTimeSeconds: 1, MessageSystemAttributeNames: ['ApproximateReceiveCount'],
+    }));
+    if (!Messages.length) break;
+    const event = { Records: Messages.map((m) => ({ messageId: m.MessageId, body: m.Body ?? '', attributes: m.Attributes })) } as unknown as SQSEvent;
+    const failed = new Set((await retryUsage(ddb, sqs, cfg, event)).batchItemFailures.map((f) => f.itemIdentifier));
+    const done = Messages.filter((m) => !failed.has(m.MessageId!));
+    if (done.length) {
+      const { Failed = [] } = await sqs.send(new DeleteMessageBatchCommand({
+        QueueUrl: cfg.queueUrl, Entries: done.map((m, i) => ({ Id: String(i), ReceiptHandle: m.ReceiptHandle })),
+      }));
+      // Not deleted: received again and recorded again, which is idempotent.
+      if (Failed.length) console.warn('USAGE_RETRY_DELETE_FAILED', { failed: Failed });
+    }
+    result.done += done.length;
+    result.failed += failed.size;
+  }
+  if (result.done || result.failed) console.log('USAGE_RETRY_DRAINED', result);
+  return result;
+}
+
+export const handler = () => drain(ddb, sqs, { tableName: TABLE_NAME, dlqUrl: DLQ_URL, queueUrl: QUEUE_URL }, 40_000);
